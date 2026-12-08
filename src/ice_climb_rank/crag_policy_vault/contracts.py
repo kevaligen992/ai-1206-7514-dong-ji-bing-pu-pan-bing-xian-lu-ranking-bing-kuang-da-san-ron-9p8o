@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..sun_melt_adjudication.contracts import SunThermalPolicy
+
 
 class CragPolicyError(ValueError):
     """Base error for crag policy validation and version management."""
@@ -40,6 +42,7 @@ class CragPolicyDocument:
     rerank_weights: dict[str, float]
     temperature: float
     global_melt_blackout_windows: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    sun_thermal_adjudication: SunThermalPolicy = field(default_factory=SunThermalPolicy)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +65,7 @@ class CragPolicyDocument:
             },
             "temperature": float(self.temperature),
             "global_melt_blackout_windows": list(self.global_melt_blackout_windows),
+            "sun_thermal_adjudication": self.sun_thermal_adjudication.to_dict(),
         }
 
 

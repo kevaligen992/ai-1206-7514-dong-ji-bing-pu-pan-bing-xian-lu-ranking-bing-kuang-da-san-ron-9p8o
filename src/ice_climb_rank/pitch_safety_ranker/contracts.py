@@ -34,6 +34,9 @@ class PitchSafetyInput:
     normalized_features: NormalizedIceFeatures
     eligibility: PitchEligibilityDecision
     valid: bool = True
+    crag_sector: str | None = None
+    elevation_m: float | None = None
+    ice_thickness_cm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,9 @@ class PitchRankItem:
     safety_prob: float
     rank_index: int
     valid: bool = True
+    crag_sector: str | None = None
+    elevation_m: float | None = None
+    ice_thickness_cm: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +71,9 @@ class PitchRankItem:
             "raw_logit": round(self.raw_logit, 8),
             "safety_prob": round(self.safety_prob, 8),
             "rank_index": self.rank_index,
+            "crag_sector": self.crag_sector,
+            "elevation_m": self.elevation_m,
+            "ice_thickness_cm": self.ice_thickness_cm,
         }
 
 

@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from .alpinist_ctx_prep.contracts import AlpinistContextError
 from .crag_policy_vault.contracts import CragPolicyError, StalePolicyVersionError
+from .icefall_closure.contracts import ClosureOrderError
 from .ice_ndcg_eval.contracts import IceEvalInputError
 from .pipeline import IceClimbPipeline
 
@@ -20,6 +21,10 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/crag/policy/publish", "summary": "Publish new crag policy with optimistic version lock"},
     {"method": "POST", "path": "/api/v1/crag/policy/rollback", "summary": "Rollback crag policy to prior version"},
     {"method": "POST", "path": "/api/v1/pitches/rank", "summary": "Rank, scatter, and melt-filter icefall pitches"},
+    {"method": "POST", "path": "/api/v1/icefall/schedule", "summary": "Issue the melt-timeliness ranking order (排单入口)"},
+    {"method": "POST", "path": "/api/v1/icefall/schedule/release", "summary": "Re-release an issued order against current closure set"},
+    {"method": "GET", "path": "/api/v1/icefall/closures", "summary": "List icefall closure orders and chain verification"},
+    {"method": "POST", "path": "/api/v1/icefall/closures", "summary": "Register an append-only icefall closure order"},
     {"method": "GET", "path": "/api/v1/journal/verify", "summary": "Verify SHA-256 ranking journal hash chain"},
     {"method": "POST", "path": "/api/v1/eval/ndcg", "summary": "Run empty-safe NDCG@k, MRR, and Recall@k evaluation"},
 )
@@ -104,6 +109,17 @@ class IceClimbRequestHandler(BaseHTTPRequestHandler):
                 {"verification": report.to_dict(), "entries": entries},
             )
             return
+        if path == "/api/v1/icefall/closures":
+            snapshot = pipe.closure_snapshot()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "snapshot": snapshot.to_dict(),
+                    "closures": [o.to_dict() for o in pipe.list_closure_orders()],
+                    "chain_verification": pipe.closure_registry.verify_chain(),
+                },
+            )
+            return
         self._send_json(
             HTTPStatus.NOT_FOUND,
             {"error_code": "ROUTE_NOT_FOUND", "error": f"Unknown GET path: {path}"},
@@ -132,12 +148,57 @@ class IceClimbRequestHandler(BaseHTTPRequestHandler):
                 candidates = body.get("candidates")
                 if candidates is not None and not isinstance(candidates, list):
                     raise ValueError("candidates must be a list of pitch objects")
+                closure_orders = body.get("closure_orders")
+                if closure_orders is not None and not isinstance(closure_orders, list):
+                    raise ValueError("closure_orders must be a list")
                 result = pipe.rank_pitches(
                     guide_req,
                     candidates=candidates,
                     fit_custom_baseline=bool(candidates),
+                    closure_orders=closure_orders,
                 )
                 self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/icefall/schedule":
+                guide_req = body.get("guide_request", body)
+                if not isinstance(guide_req, dict):
+                    raise ValueError("guide_request must be an object")
+                for req_field in ("max_wi_grade", "freezing_level_m", "climb_time_utc"):
+                    if req_field not in guide_req:
+                        raise ValueError(f"Missing required field: {req_field}")
+                candidates = body.get("candidates")
+                if candidates is not None and not isinstance(candidates, list):
+                    raise ValueError("candidates must be a list of pitch objects")
+                closure_orders = body.get("closure_orders")
+                if closure_orders is not None and not isinstance(closure_orders, list):
+                    raise ValueError("closure_orders must be a list")
+                order = pipe.issue_melt_schedule(
+                    guide_req,
+                    candidates=candidates,
+                    fit_custom_baseline=bool(candidates),
+                    closure_orders=closure_orders,
+                )
+                self._send_json(HTTPStatus.OK, order.to_dict())
+                return
+
+            if path == "/api/v1/icefall/schedule/release":
+                schedule = body.get("schedule", body)
+                if not isinstance(schedule, dict):
+                    raise ValueError("schedule must be a ranking result object")
+                released = pipe.release_issued_schedule(schedule)
+                self._send_json(HTTPStatus.OK, released)
+                return
+
+            if path == "/api/v1/icefall/closures":
+                orders = body.get("closure_orders", body.get("orders"))
+                if isinstance(orders, list):
+                    receipts = [pipe.register_closure_order(o).to_dict() for o in orders]
+                    self._send_json(HTTPStatus.OK, {"receipts": receipts, "count": len(receipts)})
+                    return
+                order_body = body.get("order") if isinstance(body.get("order"), dict) else body
+                receipt = pipe.register_closure_order(order_body)
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
                 return
 
             if path == "/api/v1/crag/policy/publish":
@@ -185,7 +246,7 @@ class IceClimbRequestHandler(BaseHTTPRequestHandler):
                     "actual_version": exc.actual_version,
                 },
             )
-        except (AlpinistContextError, CragPolicyError, IceEvalInputError, ValueError, KeyError, TypeError) as exc:
+        except (AlpinistContextError, CragPolicyError, ClosureOrderError, IceEvalInputError, ValueError, KeyError, TypeError) as exc:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {

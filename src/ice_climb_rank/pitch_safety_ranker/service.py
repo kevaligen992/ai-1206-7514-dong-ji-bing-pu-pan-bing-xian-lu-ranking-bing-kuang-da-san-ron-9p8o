@@ -130,11 +130,16 @@ class PitchSafetyRankerService:
             "invalidation_count": self._invalidation_count,
         }
 
-    def compute_pitch_logit(self, ctx: ClimberContext, candidate: PitchSafetyInput) -> float:
+    def compute_pitch_logit(
+        self,
+        ctx: ClimberContext,
+        candidate: PitchSafetyInput,
+        weights: SafetyModelWeights | None = None,
+    ) -> float:
         if not candidate.valid or not candidate.eligibility.eligible:
             return float("-inf")
         z = candidate.normalized_features.z_values
-        w = self._weights
+        w = weights or self._weights
         thickness_term = w.thickness_z * z.get("ice_thickness_cm", 0.0)
         temp_term = w.cold_temp_z * z.get("ice_surface_temp_c", 0.0)
         slope_term = w.slope_penalty_z * z.get("slope_angle_deg", 0.0)
@@ -145,14 +150,20 @@ class PitchSafetyRankerService:
         raw_logit = thickness_term + temp_term + slope_term + candle_term + delam_term + grade_term + alt_term
         return max(-450.0, min(450.0, raw_logit))
 
-    def _build_cache_key(self, ctx: ClimberContext, candidates: Sequence[PitchSafetyInput]) -> str:
+    def _build_cache_key(
+        self,
+        ctx: ClimberContext,
+        candidates: Sequence[PitchSafetyInput],
+        config_hash: str,
+        weights: SafetyModelWeights,
+    ) -> str:
         payload = {
-            "config_hash": self._config_hash,
+            "config_hash": config_hash,
             "guide_id": ctx.guide_id,
             "max_wi": ctx.max_wi_grade,
             "style": ctx.style_preference,
             "freezing_m": ctx.freezing_level_m,
-            "temperature": self._weights.temperature,
+            "temperature": weights.temperature,
             "candidates": [
                 {
                     "id": c.pitch_id,
@@ -161,17 +172,33 @@ class PitchSafetyRankerService:
                     "candle": c.candlestick_ratio,
                     "delam": c.delamination_risk,
                     "gm": c.eligibility.grade_margin,
+                    "sector": c.crag_sector,
+                    "elev": c.elevation_m,
+                    "thick": c.ice_thickness_cm,
                 }
                 for c in candidates
             ],
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
-        return f"{self._config_hash}:{digest}"
+        return f"{config_hash}:{digest}"
 
     def rank_queue(
-        self, ctx: ClimberContext, candidates: Sequence[PitchSafetyInput], use_cache: bool = True
+        self,
+        ctx: ClimberContext,
+        candidates: Sequence[PitchSafetyInput],
+        use_cache: bool = True,
+        *,
+        config_hash: str | None = None,
+        weights: SafetyModelWeights | None = None,
     ) -> PitchSafetyQueueResult:
-        cache_key = self._build_cache_key(ctx, candidates)
+        """Score a queue.
+
+        ``config_hash``/``weights`` pin the policy snapshot for this run so a
+        concurrent publish/rollback cannot swap temperature or hash mid-batch.
+        """
+        effective_hash = config_hash or self._config_hash
+        effective_weights = weights or self._weights
+        cache_key = self._build_cache_key(ctx, candidates, effective_hash, effective_weights)
         if use_cache and cache_key in self._cache:
             cached = self._cache[cache_key]
             return PitchSafetyQueueResult(
@@ -187,10 +214,10 @@ class PitchSafetyRankerService:
 
         mask = [bool(c.valid and c.eligibility.eligible) for c in candidates]
         logits = [
-            self.compute_pitch_logit(ctx, c) if keep else 0.0
+            self.compute_pitch_logit(ctx, c, effective_weights) if keep else 0.0
             for c, keep in zip(candidates, mask)
         ]
-        probs, lse, all_masked = stable_softmax(logits, valid_mask=mask, temperature=self._weights.temperature)
+        probs, lse, all_masked = stable_softmax(logits, valid_mask=mask, temperature=effective_weights.temperature)
 
         valid_entries: list[tuple[PitchSafetyInput, float, float]] = []
         for cand, logit, prob, keep in zip(candidates, logits, probs, mask):
@@ -213,13 +240,16 @@ class PitchSafetyRankerService:
                 safety_prob=prob,
                 rank_index=idx + 1,
                 valid=True,
+                crag_sector=cand.crag_sector,
+                elevation_m=cand.elevation_m,
+                ice_thickness_cm=cand.ice_thickness_cm,
             )
             for idx, (cand, logit, prob) in enumerate(valid_entries)
         )
         status = "ALL_MASKED_QUEUE" if all_masked else "OK"
         result = PitchSafetyQueueResult(
             guide_id=ctx.guide_id,
-            config_hash=self._config_hash,
+            config_hash=effective_hash,
             logsumexp_z=lse,
             all_masked=all_masked,
             status_code=status,

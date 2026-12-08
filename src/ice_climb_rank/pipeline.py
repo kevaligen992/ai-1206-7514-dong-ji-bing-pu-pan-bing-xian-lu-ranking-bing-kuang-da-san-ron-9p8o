@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -16,7 +18,12 @@ from .alpinist_ctx_prep import (
 from .crag_policy_vault import CragPolicyVaultService, PolicyPublishReceipt, PolicyVersionSnapshot
 from .crag_wal_store import CragWalStore
 from .ice_ndcg_eval import EvalAggregateSummary, IceNdcgEvalService
+from .icefall_closure import (
+    IcefallClosureRegistry,
+    REASON_CLOSURE_EXCLUDED,
+)
 from .icefall_rank_log import ChainVerificationReport, IcefallRankLogService
+from .icefall_schedule import MeltScheduleOrder, build_melt_schedule_order, apply_closure_enforcement
 from .icegrade_div_mix import DiversityPolicySpec, IceGradeDivMixService
 from .icethick_welford_norm import (
     IceFeatureRecord,
@@ -61,6 +68,7 @@ class IceClimbPipeline:
         self.div_mix = IceGradeDivMixService()
         self.melt_rerank = MeltAgeRerankService()
         self.rank_log = IcefallRankLogService(store=self.store)
+        self.closure_registry = IcefallClosureRegistry(store=self.store)
         self.policy_vault = CragPolicyVaultService(
             store=self.store,
             initial_policy=seed_policy,
@@ -133,6 +141,9 @@ class IceClimbPipeline:
                     normalized_features=norm,
                     eligibility=elig,
                     valid=elig.eligible,
+                    crag_sector=str(raw.get("crag_sector", "")),
+                    elevation_m=float(raw.get("elevation_m", 3400.0)),
+                    ice_thickness_cm=float(raw.get("ice_thickness_cm", 45.0)),
                 )
             )
         return safety_inputs, rejected
@@ -143,9 +154,19 @@ class IceClimbPipeline:
         candidates: Sequence[dict[str, Any]] | None = None,
         top_k_override: int | None = None,
         fit_custom_baseline: bool = False,
+        closure_orders: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        # Pin the exact policy version/config snapshot for this whole run.  A
+        # concurrent publish/rollback may swap the shared downstream services'
+        # mutable policy/hash, but this run keeps using the pinned half-life and
+        # weights end-to-end (no old/new half-life mixing).
         active = self.policy_vault.get_active_policy()
         policy = active.policy
+        pinned_melt_policy = self.policy_vault.build_melt_rerank_policy(policy)
+        pinned_safety_weights = replace(
+            self.safety_ranker.weights, temperature=float(policy.temperature)
+        )
+
         raw_pitches = list(candidates) if candidates is not None else list(self.seed_pitches)
         if not raw_pitches:
             raise ValueError("Candidate pitch list cannot be empty")
@@ -166,14 +187,118 @@ class IceClimbPipeline:
             ),
         )
         ctx = self.ctx_prep.prepare_context(ctx_in)
+        issued_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # Closure orders supplied with the request are recorded only after the
+        # request is validated; the run then pins its closure snapshot.  The
+        # registry is append-only/monotonic: a late record only grows the
+        # enforced closure set.
+        inline_orders: list[dict[str, Any]] = list(closure_orders or [])
+        request_orders = guide_request.get("closure_orders")
+        if isinstance(request_orders, list):
+            inline_orders.extend(o for o in request_orders if isinstance(o, dict))
+        for order in inline_orders:
+            self.closure_registry.register_order(order)
+
+        closure_snapshot = self.closure_registry.snapshot()
+        closure_report = self.closure_registry.enforce(raw_pitches, closure_snapshot)
+        closed_ids = set(closure_report.closed_pitch_ids)
+        working_pitches = [
+            pitch for pitch in raw_pitches
+            if str(pitch.get("pitch_id")) not in closed_ids
+        ]
+        closure_exclusions = [
+            {
+                **decision.to_dict(),
+                "reason_code": REASON_CLOSURE_EXCLUDED,
+                "enforcement_stage": "PRE_RANK_REGISTRY",
+            }
+            for decision in closure_report.decisions
+            if decision.closed
+        ]
+
+        if not working_pitches:
+            # Every candidate is blocked by a current closure order: issue an
+            # explicit empty schedule rather than feeding an empty batch into
+            # the Welford fitter (whose EMPTY_FIT_BATCH contract is intentional).
+            schedule_status = "ALL_CLOSED_BY_CLOSURE_ORDER"
+            journal_entry = self.rank_log.append_decision(
+                guide_id=ctx.guide_id,
+                policy_version=active.version,
+                config_hash=active.config_hash,
+                top_pitch_ids=[],
+                excluded_pitch_ids=sorted(closed_ids),
+                metadata={
+                    "status_code": schedule_status,
+                    "schedule_status": schedule_status,
+                    "conserved_count": 0,
+                    "rejected_eligibility": 0,
+                    "half_life_hours": pinned_melt_policy.freshness_half_life_hours,
+                    "policy_version_pin": active.version,
+                    "closure_version": closure_snapshot.closure_version,
+                    "closure_hash": closure_snapshot.closure_hash,
+                    "closure_excluded_ids": sorted(closed_ids),
+                    "sun_adjudicated_ids": [],
+                },
+            )
+            return {
+                "schedule_id": f"SCH-{journal_entry.entry_id}",
+                "issued_at_utc": issued_at,
+                "schedule_status": schedule_status,
+                "policy_version": active.version,
+                "config_hash": active.config_hash,
+                "degraded": active.degraded,
+                "fallback_reason": active.fallback_reason,
+                "guide_context": ctx.to_dict(),
+                "welford_zero_variance_features": [],
+                "eligibility_rejected": [],
+                "safety_ranking": {
+                    "guide_id": ctx.guide_id,
+                    "config_hash": active.config_hash,
+                    "logsumexp_z": None,
+                    "all_masked": True,
+                    "status_code": "ALL_MASKED_QUEUE",
+                    "cache_hit": False,
+                    "ranked_items": [],
+                    "climber_warnings": list(ctx.warnings),
+                },
+                "diversity_scatter": {
+                    "target_k": ctx.top_k,
+                    "conserved_count": 0,
+                    "slope_quotas": [],
+                    "condition_quotas": [],
+                    "scattered_items": [],
+                    "consecutive_slope_repeats": 0,
+                    "consecutive_condition_repeats": 0,
+                },
+                "melt_rerank": {
+                    "climb_time_utc": ctx.climb_time_utc.isoformat().replace("+00:00", "Z"),
+                    "config_hash": active.config_hash,
+                    "cache_hit": False,
+                    "status_code": schedule_status,
+                    "surviving_pitches": [],
+                    "excluded_pitches": [],
+                    "sun_adjudication": None,
+                },
+                "sun_adjudication": None,
+                "closure": closure_snapshot.to_dict(),
+                "closure_exclusions": closure_exclusions,
+                "final_schedule": [],
+                "journal_entry": journal_entry.to_dict(),
+            }
 
         if fit_custom_baseline or self.baseline_snapshot is None:
-            snapshot = self._fit_welford_on_dicts(raw_pitches)
+            snapshot = self._fit_welford_on_dicts(working_pitches)
         else:
             snapshot = self.baseline_snapshot
 
-        safety_inputs, rejected_elig = self._build_safety_inputs(ctx, raw_pitches, snapshot)
-        safety_res = self.safety_ranker.rank_queue(ctx, safety_inputs)
+        safety_inputs, rejected_elig = self._build_safety_inputs(ctx, working_pitches, snapshot)
+        safety_res = self.safety_ranker.rank_queue(
+            ctx,
+            safety_inputs,
+            config_hash=active.config_hash,
+            weights=pinned_safety_weights,
+        )
 
         div_policy = DiversityPolicySpec(
             top_k=ctx.top_k,
@@ -184,10 +309,21 @@ class IceClimbPipeline:
             condition_bucket_weights=policy.condition_bucket_weights,
         )
         div_res = self.div_mix.diversify(safety_res.ranked_items, policy=div_policy)
-        melt_res = self.melt_rerank.rerank(div_res.scattered_items, climb_time_utc=ctx.climb_time_utc)
+        melt_res = self.melt_rerank.rerank(
+            div_res.scattered_items,
+            climb_time_utc=ctx.climb_time_utc,
+            policy=pinned_melt_policy,
+            config_hash=active.config_hash,
+            freezing_level_m=float(ctx.freezing_level_m),
+        )
 
         top_ids = [p.pitch_id for p in melt_res.surviving_pitches]
         excluded_ids = [e.pitch_id for e in melt_res.excluded_pitches]
+        for closed_id in sorted(closed_ids):
+            if closed_id not in excluded_ids:
+                excluded_ids.append(closed_id)
+
+        schedule_status = melt_res.status_code
         journal_entry = self.rank_log.append_decision(
             guide_id=ctx.guide_id,
             policy_version=active.version,
@@ -196,11 +332,26 @@ class IceClimbPipeline:
             excluded_pitch_ids=excluded_ids,
             metadata={
                 "status_code": melt_res.status_code,
+                "schedule_status": schedule_status,
                 "conserved_count": div_res.conserved_count,
                 "rejected_eligibility": len(rejected_elig),
+                "half_life_hours": pinned_melt_policy.freshness_half_life_hours,
+                "policy_version_pin": active.version,
+                "closure_version": closure_snapshot.closure_version,
+                "closure_hash": closure_snapshot.closure_hash,
+                "closure_excluded_ids": sorted(closed_ids),
+                "sun_adjudicated_ids": (
+                    list(melt_res.adjudication_report.adjudicated_pitch_ids)
+                    if melt_res.adjudication_report is not None
+                    else []
+                ),
             },
         )
+        schedule_id = f"SCH-{journal_entry.entry_id}"
         return {
+            "schedule_id": schedule_id,
+            "issued_at_utc": issued_at,
+            "schedule_status": schedule_status,
             "policy_version": active.version,
             "config_hash": active.config_hash,
             "degraded": active.degraded,
@@ -211,9 +362,75 @@ class IceClimbPipeline:
             "safety_ranking": safety_res.to_dict(),
             "diversity_scatter": div_res.to_dict(),
             "melt_rerank": melt_res.to_dict(),
+            "sun_adjudication": (
+                melt_res.adjudication_report.to_dict()
+                if melt_res.adjudication_report is not None
+                else None
+            ),
+            "closure": closure_snapshot.to_dict(),
+            "closure_exclusions": closure_exclusions,
             "final_schedule": [p.to_dict() for p in melt_res.surviving_pitches],
             "journal_entry": journal_entry.to_dict(),
         }
+
+    def issue_melt_schedule(
+        self,
+        guide_request: dict[str, Any],
+        candidates: Sequence[dict[str, Any]] | None = None,
+        top_k_override: int | None = None,
+        fit_custom_baseline: bool = False,
+        closure_orders: Sequence[dict[str, Any]] | None = None,
+    ) -> MeltScheduleOrder:
+        """Icefall scheduling entry: issue the melt-timeliness ranking order."""
+        result = self.rank_pitches(
+            guide_request,
+            candidates=candidates,
+            top_k_override=top_k_override,
+            fit_custom_baseline=fit_custom_baseline,
+            closure_orders=closure_orders,
+        )
+        return build_melt_schedule_order(result)
+
+    def register_closure_order(self, order: dict[str, Any]) -> Any:
+        """Record an icefall closure order (append-only, idempotent on order_id)."""
+        return self.closure_registry.register_order(order)
+
+    def list_closure_orders(self) -> list[Any]:
+        return self.closure_registry.list_orders()
+
+    def closure_snapshot(self) -> Any:
+        return self.closure_registry.snapshot()
+
+    def release_issued_schedule(
+        self, schedule: dict[str, Any] | MeltScheduleOrder
+    ) -> dict[str, Any]:
+        """Re-release an already-issued schedule against the CURRENT closure set.
+
+        Closure orders arriving after issuance must never let a closed segment
+        pass again.  Historical journal entries and the original result object
+        are not mutated; the returned document carries an audit enforcement
+        block and renumbered lines.
+        """
+        if isinstance(schedule, MeltScheduleOrder):
+            result = schedule.to_dict()
+        else:
+            result = dict(schedule)
+        snapshot = self.closure_registry.snapshot()
+        report = self.closure_registry.enforce(result.get("final_schedule", []), snapshot)
+        return apply_closure_enforcement(result, report)
+
+    # Descriptive alias for the post-issuance closure enforcement entry.
+    enforce_issued_schedule = release_issued_schedule
+
+    # Entry-point aliases for the icefall scheduling (排单) surface.
+    issue_schedule = issue_melt_schedule
+    run_schedule = issue_melt_schedule
+    create_melt_schedule = issue_melt_schedule
+
+    # Closure registry convenience aliases.
+    register_closure = register_closure_order
+    list_closures = list_closure_orders
+    closure_snapshot_view = closure_snapshot
 
     def run_demo(self) -> dict[str, Any]:
         req_file = self.sample_dir / "guide_climb_requests.json"

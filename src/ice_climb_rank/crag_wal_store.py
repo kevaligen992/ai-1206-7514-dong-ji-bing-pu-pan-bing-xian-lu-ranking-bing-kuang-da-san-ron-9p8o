@@ -107,6 +107,33 @@ class CragWalStore:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS icefall_closure_orders (
+                    seq_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT NOT NULL UNIQUE,
+                    scope_type TEXT NOT NULL,
+                    targets_json TEXT NOT NULL,
+                    issued_at_utc TEXT NOT NULL,
+                    received_at_utc TEXT NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    order_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS icefall_closure_state (
+                    slot_id INTEGER PRIMARY KEY CHECK (slot_id = 1),
+                    closure_version INTEGER NOT NULL,
+                    closure_hash TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                )
+                """
+            )
 
     @property
     def status(self) -> WalStoreStatus:

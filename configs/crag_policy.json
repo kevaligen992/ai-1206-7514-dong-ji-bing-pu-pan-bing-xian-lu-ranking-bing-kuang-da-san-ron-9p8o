@@ -26,6 +26,15 @@
     "delamination_penalty": 0.25
   },
   "temperature": 1.0,
+  "sun_thermal_adjudication": {
+    "enabled": true,
+    "sun_aspects": ["S", "SW", "SE"],
+    "lapse_rate_c_per_km": 6.5,
+    "penalty_coef_per_c": 0.045,
+    "thin_thickness_cm": 35.0,
+    "resilient_thickness_cm": 70.0,
+    "max_altitude_delta_m": 600.0
+  },
   "global_melt_blackout_windows": [
     {
       "window_id": "south-aspect-afternoon-1",

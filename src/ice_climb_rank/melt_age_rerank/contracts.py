@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from ..pitch_safety_ranker.contracts import PitchRankItem
+from ..sun_melt_adjudication.contracts import SunThermalAdjudicationReport
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class MeltRerankPolicy:
     freshness_weight: float = 0.28
     delamination_penalty: float = 0.25
     global_blackout_windows: tuple[MeltWindowUtc, ...] = ()
+    sun_thermal: Any = None  # SunThermalPolicy | None; None keeps legacy scoring exact
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,15 @@ class RerankedPitchItem:
     final_score: float
     final_rank: int
     scatter_position: int
+    crag_sector: str | None = None
+    elevation_m: float | None = None
+    ice_thickness_cm: float | None = None
+    altitude_delta_m: float = 0.0
+    thermal_delta_c: float = 0.0
+    sun_facing: bool = False
+    thickness_bearing: float = 0.0
+    sun_thermal_penalty: float = 0.0
+    adjudication_code: str = "SUN_THERMAL_NOT_APPLIED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +90,17 @@ class RerankedPitchItem:
             "final_score": round(self.final_score, 8),
             "final_rank": self.final_rank,
             "scatter_position": self.scatter_position,
+            "crag_sector": self.crag_sector,
+            "elevation_m": None if self.elevation_m is None else round(self.elevation_m, 4),
+            "ice_thickness_cm": (
+                None if self.ice_thickness_cm is None else round(self.ice_thickness_cm, 4)
+            ),
+            "altitude_delta_m": round(self.altitude_delta_m, 4),
+            "thermal_delta_c": round(self.thermal_delta_c, 6),
+            "sun_facing": bool(self.sun_facing),
+            "thickness_bearing": round(self.thickness_bearing, 6),
+            "sun_thermal_penalty": round(self.sun_thermal_penalty, 8),
+            "adjudication_code": self.adjudication_code,
         }
 
 
@@ -90,6 +112,7 @@ class MeltRerankResult:
     status_code: str
     surviving_pitches: tuple[RerankedPitchItem, ...] = field(default_factory=tuple)
     excluded_pitches: tuple[ExcludedMeltPitch, ...] = field(default_factory=tuple)
+    adjudication_report: SunThermalAdjudicationReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,4 +122,7 @@ class MeltRerankResult:
             "status_code": self.status_code,
             "surviving_pitches": [p.to_dict() for p in self.surviving_pitches],
             "excluded_pitches": [e.to_dict() for e in self.excluded_pitches],
+            "sun_adjudication": (
+                self.adjudication_report.to_dict() if self.adjudication_report is not None else None
+            ),
         }
